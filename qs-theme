@@ -495,6 +495,7 @@ expand_wallpapers() {
             *'$WALLPAPERS'*)
                 line=${line%%'$WALLPAPERS'*}$WALLPAPER_LIB${line#*'$WALLPAPERS'} ;;
         esac
+        # shellcheck disable=SC2088 # a literal ~/ in the file, not a path
         case $line in "~/"*) line=$HOME/${line#\~/} ;; esac
         for f in $line; do
             [ -f "$f" ] && printf '%s\n' "$f"
@@ -819,6 +820,7 @@ cmd_refresh() {
         esac
     done
 
+    # shellcheck disable=SC2046 # one argument per theme name
     [ $# -gt 0 ] || set -- $(cmd_upstream_list)
     [ $# -gt 0 ] || die "no theme names an upstream"
 
