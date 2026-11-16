@@ -62,6 +62,7 @@
 #   rofi-colors.rasi      rofi             @import                next launch
 #   hypr-colors.conf      Hyprland         source = + $vars       hyprctl reload
 #   mako-config           mako             mako -c <path>         makoctl reload
+#   (none)                herdr            theme "terminal"       SIGWINCH
 #
 # Two consumers have no include directive, so their whole config is generated:
 # mako (which is why its template carries settings that are not colours) and
@@ -575,7 +576,30 @@ reload_consumers() {
     # emacs-pgtk, and the name differs again on the next machine.
     command -v emacsclient >/dev/null &&
         emacsclient -a false -e '(nl/qs-theme-sync)' >/dev/null 2>&1
+    herdr_redraw
     :
+}
+
+# herdr's `terminal` theme takes its UI colours from the host terminal's ANSI
+# palette, but a client only re-reads that palette when it redraws after a
+# SIGWINCH. So each attached client gets one - never the server, which owns
+# the panes and has no host terminal to ask. Both are named herdr; the server
+# is the one whose first argument is `server`.
+#
+# The terminals reload asynchronously (alacritty on its own inotify watch,
+# ghostty on the SIGUSR2 above), so the signal waits a moment: sent at once,
+# herdr could ask for the palette before the new one is in and keep the old
+# colours.
+herdr_redraw() {
+    herdr_clients=""
+    for pid in $(pgrep -x herdr 2>/dev/null); do
+        # shellcheck disable=SC2046 # split into argv on purpose
+        set -- $(tr '\0' ' ' < /proc/"$pid"/cmdline 2>/dev/null)
+        [ "${2:-}" = server ] && continue
+        herdr_clients="$herdr_clients $pid"
+    done
+    [ -n "$herdr_clients" ] || return 0
+    ( sleep 0.5; kill -WINCH $herdr_clients 2>/dev/null ) &
 }
 
 # ── Commands ─────────────────────────────────────────────────────────────
