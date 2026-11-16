@@ -30,6 +30,22 @@ hc_alias() {
     esac
 }
 
+# hc_occasional <host>: true for a host that is usually off. When ssh cannot
+# get a command run there, the scripts report it as "off" and leave the exit
+# status alone; when it is up, it is handled like any other host.
+#
+# gudrun-wsl runs only while gudrun is booted into Windows. It shares gudrun's
+# address and port, so while gudrun runs Linux, `ssh gudrun-wsl` meets
+# gudrun's own sshd and fails host key verification (its HostKeyAlias is
+# gudrun-wsl). That failure, like a refused or timed-out connection, means
+# "not running" here.
+hc_occasional() {
+    case "$1" in
+        gudrun-wsl) return 0 ;;
+    esac
+    return 1
+}
+
 # hc_local_host <user@hostname>: the nix/hosts/ name of that machine, or nothing.
 hc_local_host() {
     case "$1" in

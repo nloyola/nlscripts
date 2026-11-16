@@ -32,8 +32,9 @@
 #   wrong            the passphrase was rejected; nothing cached (exit 4)
 #   missing          the host has no gpg-unlock --stdin yet - run update-all-hosts
 #   unreachable      ssh itself failed
+#   off              ssh failed on a host that is usually off (hc_occasional)
 #   failed           anything else, with gpg-unlock's last line
-# Exit 0 every host unlocked/already/no-key, 1 a host failed or rejected the
+# Exit 0 every host unlocked/already/no-key/off, 1 a host failed or rejected the
 # passphrase, 2 a host could not be reached (as in update-all-hosts, not knowing
 # outranks a known failure).
 #
@@ -124,7 +125,11 @@ unlock() {  # unlock <host>
         3)  verdict=no-key ;;
         4)  verdict=wrong ;;
         127) verdict="missing gpg-unlock not found - run update-all-hosts" ;;
-        255) if grep -q 'Host key verification failed' "$log"; then
+        255) if hc_occasional "$h"; then
+                 # Usually off (see lib/home-config-hosts.sh): any ssh failure
+                 # there, a host key mismatch included, means it is not running.
+                 verdict="off ${last:-no output}"
+             elif grep -q 'Host key verification failed' "$log"; then
                  verdict="failed host key verification failed - check the key yourself"
              elif grep -q 'Permission denied (' "$log"; then
                  verdict="failed ssh authentication refused"

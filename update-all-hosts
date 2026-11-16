@@ -3,7 +3,8 @@
 #
 #   update-all-hosts [--host NAME]... [--off-lan] [-- <command>]
 #       Run <command> on every host in home_config's nix/hosts/, all at once,
-#       and finish with one line per host: ok, failed or unreachable, and why.
+#       and finish with one line per host: ok, failed or unreachable, and why,
+#       or off for a host that is usually off (hc_occasional) and was.
 #       The default command is
 #           cd ~/home_config && git pull &&
 #           git submodule update --init --recursive && hm-switch && hm-switch --gc
@@ -12,7 +13,8 @@
 #
 # Exit 0 every host ok, 1 a host failed, 2 a host could not be reached. As in
 # omarchy-update, not knowing outranks a known failure: a run with a host
-# unreached has not answered "is everything up to date?".
+# unreached has not answered "is everything up to date?". An occasional host
+# that is off counts for neither: it catches up the next time it is on.
 #
 # THERE IS NO REMOTE DEPLOY. Each host pulls and switches itself, so this is
 # ssh plus bookkeeping. The host you run it on is run directly rather than over
@@ -155,6 +157,10 @@ update() {  # update <host>
 
     if [ "$rc" -eq 0 ]; then
         verdict=ok
+    elif [ "$h" != "$me" ] && [ "$rc" -eq 255 ] && hc_occasional "$h"; then
+        # Usually off (see lib/home-config-hosts.sh): any ssh failure there,
+        # a host key mismatch included, means it is not running.
+        verdict="off $(reason "$log")"
     elif [ "$h" != "$me" ] && [ "$rc" -eq 255 ] &&
          ! grep -q 'Host key verification failed\|Permission denied (' "$log"; then
         # 255 is ssh's own failure, as opposed to the remote command's.
