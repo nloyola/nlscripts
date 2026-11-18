@@ -10,6 +10,8 @@ Personal Linux script collection.
 
 See `VALIDATION.md` for the validation report and dependency notes.
 
+**[CODING_STANDARDS.md](CODING_STANDARDS.md)** holds the rules the active scripts are held to: layout, script headers, shell conventions, multi-host and secret handling, the `qs-*` JSON contract, and testing. Read it before writing code, and check changes against it in review.
+
 ## Compatibility symlinks
 
 The repository root also keeps compatibility symlinks for `legacy/` and `archive/` scripts. Active scripts are real files at the root.
