@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # Shared host table for the scripts that drive every home_config host
 # (update-all-hosts, gpg-unlock-all). Sourced, not run; POSIX sh.
 #
