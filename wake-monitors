@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Wake a Hyprland host's monitors over ssh, when its own mouse and keyboard
+# no longer do.
+#
+# Usage:
+#   wake-monitors [host]    host defaults to asterix
+#
+# Exit status:
+#   0  every monitor reports dpmsStatus 1 afterwards
+#   1  Hyprland answered, but a monitor still reports dpmsStatus 0
+#   2  usage error, or the host or its Hyprland could not be reached
+#
+# WHY NOT JUST MOVE THE MOUSE. On asterix, hypridle's DPMS blank sometimes does
+# not come back on input. `hyprctl dispatch dpms on` still works, so this sends
+# it from another machine.
+#
+# THE NEWEST INSTANCE. hyprctl needs HYPRLAND_INSTANCE_SIGNATURE, which an ssh
+# shell does not have. A Hyprland that crashed and restarted leaves its old
+# directory behind in $XDG_RUNTIME_DIR/hypr, so the most recently modified
+# one is taken.
+#
+# NOTHING ELSE IS REPAIRED. If both monitors report 1 and stay dark, it is the
+# nvidia_drm DRM-master loss after a VT switch, not DPMS. Return to tty2 on
+# asterix. If that fails, `systemctl restart gdm` is the last resort, and it
+# ends the session.
+#
+# Environment:
+#   WAKE_MONITORS_SSH  ssh command (default: ssh). The tests replace it.
+
+set -uo pipefail
+
+WAKE_MONITORS_SSH=${WAKE_MONITORS_SSH:-ssh}
+me=$(basename "$0")
+
+die() {
+    echo "$me: $2" >&2
+    exit "$1"
+}
+
+[ $# -le 1 ] || die 2 "usage: $me [host]"
+host=${1:-asterix}
+
+# shellcheck disable=SC2016 # expanded on the remote host, not here
+remote='
+dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr
+sig=$(ls -t "$dir" 2>/dev/null | head -1)
+[ -n "$sig" ] || { echo "no Hyprland instance in $dir" >&2; exit 3; }
+export HYPRLAND_INSTANCE_SIGNATURE=$sig
+hyprctl dispatch dpms on >/dev/null || exit 3
+sleep 1
+hyprctl monitors || exit 3
+'
+
+out=$($WAKE_MONITORS_SSH -o ConnectTimeout=5 "$host" "$remote")
+status=$?
+[ "$status" -eq 0 ] || die 2 "could not reach Hyprland on $host (exit $status)"
+
+report=$(printf '%s\n' "$out" | awk '
+    /^Monitor / { name = $2 }
+    /dpmsStatus:/ { print name, ($2 == 1 ? "on" : "OFF") }
+')
+[ -n "$report" ] || die 2 "no monitors reported by Hyprland on $host"
+
+printf '%s\n' "$report" | sed "s/^/$host: /"
+if printf '%s\n' "$report" | grep -q ' OFF$'; then
+    exit 1
+fi
+exit 0
