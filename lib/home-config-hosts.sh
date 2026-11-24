@@ -35,6 +35,11 @@ hc_alias() {
 # get a command run there, the scripts report it as "off" and leave the exit
 # status alone; when it is up, it is handled like any other host.
 #
+# gudrun is a laptop, often suspended or away, so a run that cannot reach it
+# is not a failure. While it is booted into Windows its address answers with
+# gudrun-wsl's sshd, so `ssh gudrun` fails host key verification; that means
+# "not running" too.
+#
 # gudrun-wsl runs only while gudrun is booted into Windows. It shares gudrun's
 # address and port, so while gudrun runs Linux, `ssh gudrun-wsl` meets
 # gudrun's own sshd and fails host key verification (its HostKeyAlias is
@@ -42,7 +47,7 @@ hc_alias() {
 # "not running" here.
 hc_occasional() {
     case "$1" in
-        gudrun-wsl) return 0 ;;
+        gudrun|gudrun-wsl) return 0 ;;
     esac
     return 1
 }
