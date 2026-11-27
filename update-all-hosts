@@ -15,6 +15,16 @@
 # omarchy-update, not knowing outranks a known failure: a run with a host
 # unreached has not answered "is everything up to date?". An occasional host
 # that is off counts for neither: it catches up the next time it is on.
+# Exit 130 when the run was stopped by Ctrl+C, TERM or HUP.
+#
+# CTRL+C STOPS EVERY HOST, which takes a trap: a non-interactive sh starts its
+# & jobs with SIGINT ignored, so the per-host ssh never sees the terminal's
+# signal and used to carry on after the script itself had died. On INT, TERM
+# or HUP the run sends TERM to everything under the per-host jobs, still
+# prints the table, with each stopped host "interrupted", and exits 130.
+# A remote command does not die with its ssh, as there is no pty to deliver a
+# SIGHUP: it stops at its next line of output, on SIGPIPE, which for git and
+# nix is at once. A host stopped inside hm-switch keeps its old generation.
 #
 # THERE IS NO REMOTE DEPLOY. Each host pulls and switches itself, so this is
 # ssh plus bookkeeping. The host you run it on is run directly rather than over
@@ -157,6 +167,8 @@ update() {  # update <host>
 
     if [ "$rc" -eq 0 ]; then
         verdict=ok
+    elif [ -e "$run/.interrupted" ]; then
+        verdict="interrupted stopped before it finished"
     elif [ "$h" != "$me" ] && [ "$rc" -eq 255 ] && hc_occasional "$h"; then
         # Usually off (see lib/home-config-hosts.sh): any ssh failure there,
         # a host key mismatch included, means it is not running.
@@ -174,10 +186,34 @@ update() {  # update <host>
 
 echo "updating:$hosts"
 [ -n "$me" ] && case " $hosts " in *" $me "*) echo "($me is this machine, run locally)" ;; esac
+# Stop every host still running: TERM to all descendants of the per-host
+# subshells, which are left alive to record "interrupted". The whole tree is
+# collected before anything is signalled, so nothing is reparented to init
+# and missed.
+stop() {
+    trap '' INT TERM HUP
+    : >"$run/.interrupted"
+    tree=
+    next=$pids
+    while [ -n "$next" ]; do
+        next=$(pgrep -P "$(printf '%s' "$next" | tr -s ' \n' ',,' | sed 's/^,//; s/,$//')")
+        tree="$tree $next"
+    done
+    # shellcheck disable=SC2086 # one pid per word
+    [ -z "${tree# }" ] || kill -TERM $tree 2>/dev/null
+    wait
+    interrupted=1
+}
+
+interrupted=0
+pids=
+trap stop INT TERM HUP
 for h in $hosts; do
-    update "$h" &
+    update "$h" 2>>"$run/$h.log" &
+    pids="$pids $!"
 done
 wait
+# A trapped signal cuts the first wait short; stop has waited for the rest.
 
 echo
 status=0
@@ -198,4 +234,5 @@ for h in $hosts; do
 done
 echo
 echo "logs: $run"
+[ "$interrupted" -eq 0 ] || exit 130
 exit "$status"
