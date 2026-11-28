@@ -40,8 +40,8 @@ usage() {
 while (( $# > 0 )); do
     case "$1" in
         --copy-only) copy_only=true; shift ;;
-        --index)     index="${2:-}"; shift 2 ;;
-        --file)      mime="${2:-}"; path="${3:-}"; shift 3 ;;
+        --index)     (( $# >= 2 )) || usage; index=$2; shift 2 ;;
+        --file)      (( $# >= 3 )) || usage; mime=$2; path=$3; shift 3 ;;
         *)           usage ;;
     esac
 done
@@ -49,12 +49,15 @@ done
 if [ -n "$index" ]; then
     [[ $index =~ ^[0-9]+$ ]] || usage
     [ -r "$HISTORY_PATH" ] || exit 1
-    # -j so the text goes out exactly as stored: no JSON quoting, and no
-    # trailing newline jq would otherwise add to every copy.
-    jq -e --argjson index "$index" \
-        '.[$index].type == "text" and (.[$index].text | type == "string")' \
-        "$HISTORY_PATH" >/dev/null || exit 1
-    jq -j --argjson index "$index" '.[$index].text' "$HISTORY_PATH" | wl-copy
+    # One read of the file: the panel can rewrite it between two, and the
+    # index would then name a different entry. The text comes out as JSON so
+    # the exit status says whether entry <n> was text at all, and a second jq
+    # over that string - not over the file - unquotes it. -j so it goes out
+    # exactly as stored, with no trailing newline added to every copy.
+    entry_json=$(jq -ce --argjson index "$index" '
+        .[$index] | select(type == "object" and .type == "text" and (.text | type == "string")) | .text
+    ' "$HISTORY_PATH" 2>/dev/null) || exit 1
+    jq -j '.' <<<"$entry_json" | wl-copy
 elif [ -n "$mime" ] && [ -n "$path" ]; then
     [ -r "$path" ] || exit 1
     wl-copy --type "$mime" < "$path"

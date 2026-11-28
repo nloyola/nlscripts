@@ -28,7 +28,7 @@ usage() {
 
 while (( $# > 0 )); do
     case "$1" in
-        --index) index="${2:-}"; shift 2 ;;
+        --index) (( $# >= 2 )) || usage; index=$2; shift 2 ;;
         *)       usage ;;
     esac
 done
@@ -36,7 +36,21 @@ done
 [[ $index =~ ^[0-9]+$ ]] || usage
 [ -r "$HISTORY_PATH" ] || exit 1
 
-entry_type=$(jq -er --argjson index "$index" '.[$index].type' "$HISTORY_PATH") || exit 1
+# One read of the file decides both the entry's type and its value: the panel
+# can rewrite the file between two, and the index would then name a different
+# entry. The trailing x keeps a value's own trailing newlines, which $(...)
+# would otherwise strip.
+entry_data=$(jq -er --argjson index "$index" '
+    .[$index] |
+    if type != "object" then error("missing")
+    elif .type == "image" and (.path | type == "string") then "image\n" + .path + "x"
+    elif .type == "text" and (.text | type == "string") then "text\n" + .text + "x"
+    else error("unsupported")
+    end
+' "$HISTORY_PATH" 2>/dev/null) || exit 1
+entry_data=${entry_data%x}
+entry_type=${entry_data%%$'\n'*}
+entry_value=${entry_data#*$'\n'}
 
 open_text() {
     local text="$1" url="" file=""
@@ -60,13 +74,11 @@ open_text() {
 
 case "$entry_type" in
     image)
-        path=$(jq -er --argjson index "$index" '.[$index].path' "$HISTORY_PATH") || exit 1
-        [ -r "$path" ] || exit 1
-        exec xdg-open "$path"
+        [ -r "$entry_value" ] || exit 1
+        exec xdg-open "$entry_value"
         ;;
     text)
-        text=$(jq -er --argjson index "$index" '.[$index].text' "$HISTORY_PATH") || exit 1
-        open_text "$text"
+        open_text "$entry_value"
         ;;
     *)
         exit 1
