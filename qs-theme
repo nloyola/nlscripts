@@ -98,10 +98,20 @@
 # downloaded file that disappeared upstream without touching a local addition.
 #
 # A package with no backgrounds/ directory at all is different: its images
-# have moved somewhere else rather than been withdrawn one by one. Omarchy did
-# this when quattro started shipping theme backgrounds as an Arch package
-# instead of committing them. Then refresh leaves the wallpapers and their
-# manifest alone, because the managed copies are the only ones left here.
+# have moved somewhere else rather than been withdrawn one by one. Then refresh
+# leaves the wallpapers and their manifest alone, because the managed copies
+# are the only ones left here.
+#
+# Where they moved to is named by a line of its own:
+#
+#   backgrounds <repo> <ref> <dir>
+#
+# a git tree whose files are this theme's backgrounds, with no backgrounds/
+# level of its own. Omarchy's built-in themes need it: since quattro their
+# images live in omacom/omarchy-themes-backgrounds, one <theme>/ directory
+# each, which Omarchy packages for Arch. The package line still names the
+# wallpaper set. A backgrounds line that names a directory the repo does not
+# have is reported, not read as an empty set.
 #
 # A theme that wants to differ from its upstream appends its overriding keys
 # to colors.toml under this line, on its own:
@@ -794,6 +804,19 @@ stage_upstream_wallpapers() {
     root=$3
     wallpaper_set=$4
     case $wallpaper_set in ''|*/*|.*) return 2 ;; esac
+    case $root in
+        .|'') backgrounds=backgrounds ;;
+        *)    backgrounds=${root%/}/backgrounds ;;
+    esac
+    # See UPSTREAM: the images can live in a repository of their own.
+    explicit=$(awk '$1 == "backgrounds" && NF == 4 { print $2, $3, $4; exit }' "$upstream")
+    if [ -n "$explicit" ]; then
+        set -- $explicit
+        repo=$1
+        ref=$2
+        backgrounds=${3%/}
+        case $backgrounds in ''|/*|.|..|../*|*/../*|*/..) return 2 ;; esac
+    fi
 
     command -v git >/dev/null 2>&1 || return 2
     key=$(printf '%s\n%s\n' "$repo" "$ref" | git hash-object --stdin) || return 2
@@ -822,15 +845,15 @@ stage_upstream_wallpapers() {
         printf '%s\n' "$commit" > "$fetched" || return 2
     fi
 
-    case $root in
-        .|'') backgrounds=backgrounds ;;
-        *)    backgrounds=${root%/}/backgrounds ;;
-    esac
     stage=$work/wallpapers-$name
     rm -rf "$stage"
     mkdir -p "$stage" || return 2
-    # No backgrounds/ at all is status 3, not an empty set: see UPSTREAM.
-    git -C "$cache" cat-file -e "$commit:$backgrounds" 2>/dev/null || return 3
+    # No backgrounds/ at all is status 3, not an empty set, and a backgrounds
+    # line naming a directory that is not there is status 4: see UPSTREAM.
+    if ! git -C "$cache" cat-file -e "$commit:$backgrounds" 2>/dev/null; then
+        [ -n "$explicit" ] && { printf '%s has no %s\n' "$repo" "$backgrounds" > "$work/missing-$name"; return 4; }
+        return 3
+    fi
     archive=$stage.tar
     git -C "$cache" archive -o "$archive" "$commit" -- "$backgrounds" || return 2
     tar xf "$archive" -C "$stage" || return 2
@@ -987,6 +1010,10 @@ cmd_refresh() {
                     wallpaper_drift=1
                 fi ;;
             1|3) ;;
+            4)
+                echo "qs-theme: $name: $(cat "$work/missing-$name")" >&2
+                broke=1
+                continue ;;
             *)
                 echo "qs-theme: $name: could not fetch its wallpaper package" >&2
                 broke=1
