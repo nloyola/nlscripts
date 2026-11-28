@@ -97,6 +97,12 @@
 # WALLPAPER_LIB/<set>/.qs-theme-managed-<name>. Refresh can then remove a
 # downloaded file that disappeared upstream without touching a local addition.
 #
+# A package with no backgrounds/ directory at all is different: its images
+# have moved somewhere else rather than been withdrawn one by one. Omarchy did
+# this when quattro started shipping theme backgrounds as an Arch package
+# instead of committing them. Then refresh leaves the wallpapers and their
+# manifest alone, because the managed copies are the only ones left here.
+#
 # A theme that wants to differ from its upstream appends its overriding keys
 # to colors.toml under this line, on its own:
 #
@@ -823,12 +829,12 @@ stage_upstream_wallpapers() {
     stage=$work/wallpapers-$name
     rm -rf "$stage"
     mkdir -p "$stage" || return 2
-    if git -C "$cache" cat-file -e "$commit:$backgrounds" 2>/dev/null; then
-        archive=$stage.tar
-        git -C "$cache" archive -o "$archive" "$commit" -- "$backgrounds" || return 2
-        tar xf "$archive" -C "$stage" || return 2
-        rm -f "$archive"
-    fi
+    # No backgrounds/ at all is status 3, not an empty set: see UPSTREAM.
+    git -C "$cache" cat-file -e "$commit:$backgrounds" 2>/dev/null || return 3
+    archive=$stage.tar
+    git -C "$cache" archive -o "$archive" "$commit" -- "$backgrounds" || return 2
+    tar xf "$archive" -C "$stage" || return 2
+    rm -f "$archive"
     printf '%s\n' "$wallpaper_set" > "$work/wallpaper-set-$name" || return 2
     printf '%s\n' "$stage/$backgrounds"
 }
@@ -980,7 +986,7 @@ cmd_refresh() {
                     theme_drift=1
                     wallpaper_drift=1
                 fi ;;
-            1) ;;
+            1|3) ;;
             *)
                 echo "qs-theme: $name: could not fetch its wallpaper package" >&2
                 broke=1
