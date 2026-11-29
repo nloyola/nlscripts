@@ -62,6 +62,7 @@ hc_local_host() {
         nloyola@opentaproject) echo openta ;;
         nloyola@ms-ubuntu-1)   echo stellan-vps ;;
         nloyola@srv899874)     echo replica-vps ;;
+        nloyola@srv2215601)    echo ridgeline-vps ;;
         tikitak@srv985437)     echo tikitak-vps ;;
     esac
 }
