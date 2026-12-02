@@ -1,6 +1,7 @@
 # shellcheck shell=sh
 # Shared host table for the scripts that drive every home_config host
-# (update-all-hosts, gpg-unlock-all). Sourced, not run; POSIX sh.
+# (update-all-hosts, gpg-unlock-all), and for the build_* scripts' hints.
+# Sourced, not run; POSIX sh.
 #
 # THE HOST LIST IS nix/hosts/ in home_config: one host per *.nix there. This
 # file only holds what that directory cannot say - the ssh alias where it
@@ -65,4 +66,16 @@ hc_local_host() {
         nloyola@srv2215601)    echo ridgeline-vps ;;
         tikitak@srv985437)     echo tikitak-vps ;;
     esac
+}
+
+# hc_host_file <user@hostname>: that machine's host file in home_config, for
+# the hints the build_* scripts print when a tool is missing. `hostname -s` is
+# no use there: on a VPS it names the provider's box, not a nix/hosts/ file.
+hc_host_file() {
+    _hc_h=$(hc_local_host "$1")
+    if [ -n "$_hc_h" ]; then
+        echo "nix/hosts/${_hc_h}.nix"
+    else
+        echo "nix/hosts/<host>.nix (no row for $1 in hc_local_host)"
+    fi
 }

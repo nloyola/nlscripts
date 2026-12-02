@@ -7,7 +7,7 @@ set -euo pipefail
 # ghostel pins an exact Zig version in build.zig.zon and refuses to compile
 # with anything else, so the toolchain is resolved by version rather than by
 # whatever owns the bare `zig` name. The versioned wrappers come from Home
-# Manager (nix/hosts/asterix.nix).
+# Manager, from the host file under nix/hosts/ in home_config.
 #
 # Usage:
 #   build_ghostel                 # build from the Elpaca checkout
@@ -21,6 +21,10 @@ case "$(uname -s)" in
     *)      MODULE=ghostel-module.so ;;
 esac
 SIDECAR=ghostel-module.version
+
+# shellcheck source=lib/home-config-hosts.sh
+. "$(dirname "$(readlink -f "$0")")/lib/home-config-hosts.sh"
+HOST_FILE=$(hc_host_file "$(id -un)@$(uname -n)")
 
 find_source_dir() {
     # Elpaca renamed repos/ to sources/ at some point; accept either.
@@ -62,8 +66,8 @@ resolve_zig() {
 
     if ! command -v "$binary" >/dev/null; then
         echo "ERROR: ${binary} not found on PATH." >&2
-        echo "       Add pkgs.zig_${series//./_} to nix/hosts/\$(hostname -s).nix" >&2
-        echo "       in home_config and run home-manager switch." >&2
+        echo "       Add pkgs.zig_${series//./_} to ${HOST_FILE}" >&2
+        echo "       in home_config and run hm-switch." >&2
         exit 1
     fi
 

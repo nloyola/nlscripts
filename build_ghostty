@@ -14,6 +14,10 @@ RELEASES=https://release.files.ghostty.org
 # Ghostty's release signing key, from https://ghostty.org/docs/install/build.
 MINISIGN_PUBKEY=RWQlAjJC23149WL2sEpT/l0QKy7hMIFhYdQOFy0Z7z7PbneUgvlsnYcV
 
+# shellcheck source=lib/home-config-hosts.sh
+. "$(dirname "$(readlink -f "$0")")/lib/home-config-hosts.sh"
+HOST_FILE=$(hc_host_file "$(id -un)@$(uname -n)")
+
 install_build_dependencies() {
     echo ">>> Updating apt package metadata..."
     sudo apt update
@@ -61,8 +65,8 @@ resolve_zig() {
 
     if ! command -v "$binary" >/dev/null; then
         echo "ERROR: ${binary} not found on PATH." >&2
-        echo "       Add pkgs.zig_${series//./_} to nix/hosts/\$(hostname -s).nix" >&2
-        echo "       in home_config and run home-manager switch." >&2
+        echo "       Add pkgs.zig_${series//./_} to ${HOST_FILE}" >&2
+        echo "       in home_config and run hm-switch." >&2
         exit 1
     fi
 
@@ -134,7 +138,7 @@ fetch_release() {
 
     if ! command -v minisign >/dev/null; then
         echo "ERROR: minisign not found on PATH; cannot verify ${tarball}." >&2
-        echo "       It comes from nix/hosts/\$(hostname -s).nix in home_config." >&2
+        echo "       It comes from ${HOST_FILE} in home_config." >&2
         exit 1
     fi
     minisign -Vm "${tmp}/${tarball}" -P "$MINISIGN_PUBKEY"

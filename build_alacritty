@@ -21,6 +21,10 @@ DEST=$HOME/src/github/desktop/alacritty
 REPO=https://github.com/alacritty/alacritty
 BINDIR=$HOME/bin
 
+# shellcheck source=lib/home-config-hosts.sh
+. "$(dirname "$(readlink -f "$0")")/lib/home-config-hosts.sh"
+HOST_FILE=$(hc_host_file "$(id -un)@$(uname -n)")
+
 install_build_dependencies() {
     echo ">>> Updating apt package metadata..."
     sudo apt update
@@ -44,7 +48,7 @@ resolve_cargo() {
     if ! command -v cargo >/dev/null; then
         echo "ERROR: cargo not found on PATH." >&2
         echo "       Add ../rust-toolchain.nix to the imports in" >&2
-        echo "       home_config/nix/hosts/\$(hostname -s).nix and run hm-switch." >&2
+        echo "       home_config/${HOST_FILE} and run hm-switch." >&2
         exit 1
     fi
     command -v cargo
