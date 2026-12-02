@@ -61,7 +61,6 @@ fi
 
 #CC=gcc-10
 CC=gcc
-CFLAGS_MINE="-O3 -mtune=native -march=native -fomit-frame-pointer"
 
 # these settings come from here:
 #   https://github.com/D4lj337/Emacs-performance
@@ -356,7 +355,7 @@ ensure_tree_sitter_version
 
 if is_wsl; then
     configure_args=(
-        --prefix=$PREFIX
+        "--prefix=$PREFIX"
         --with-native-compilation=aot
         --with-modules
         --with-harfbuzz
@@ -376,7 +375,7 @@ if is_wsl; then
     )
 elif [[ "$PGTK" -eq 1 ]]; then
     configure_args=(
-        --prefix=$PREFIX
+        "--prefix=$PREFIX"
         --with-pgtk
         --without-gsettings
         --with-mailutils
@@ -395,7 +394,7 @@ elif [[ "$PGTK" -eq 1 ]]; then
     )
 elif [[ "$NOX" -eq 1 ]]; then
     configure_args=(
-        --prefix=$PREFIX
+        "--prefix=$PREFIX"
         --without-x
         --with-mailutils
         --with-native-compilation=aot
@@ -408,7 +407,7 @@ elif [[ "$NOX" -eq 1 ]]; then
     )
 else
     configure_args=(
-        --prefix=$PREFIX
+        "--prefix=$PREFIX"
         --with-x-toolkit=gtk3
         --with-xft
         --without-toolkit-scroll-bars
