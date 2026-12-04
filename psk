@@ -9,8 +9,10 @@ then
 	exit 1
 fi
 
-num=`ps -fe | grep $1 | grep -v $0 | grep -v grep | awk '{ print $2 }' | wc -l`
-for pid in `ps -fe | grep $1 | grep -v $0 | grep -v grep | awk '{ print $2 }'`
+# Spare Playwright's test runner and browsers (~/.cache/ms-playwright): `psk chrome` used to
+# kill chrome-headless-shell in the middle of an e2e run.
+num=`ps -fe | grep $1 | grep -v $0 | grep -v grep | grep -v playwright | awk '{ print $2 }' | wc -l`
+for pid in `ps -fe | grep $1 | grep -v $0 | grep -v grep | grep -v playwright | awk '{ print $2 }'`
 do
 
 #	echo "Killing pid $pid"  # Removed to speed things up
