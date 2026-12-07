@@ -45,6 +45,14 @@ These rules apply to the active scripts at the repository root and in `lib/`. `l
 - Inputs read from the system (sysfs, a CLI's output) can be redirected by an override (`QS_VPN_SYSFS`, `QS_VPN_FORTI_CMD`) so the parsing can be driven from fixtures.
 
 
+## Workarounds
+
+- **Fix the cause, not the symptom.** Before changing a script to make a failure go away, reproduce it and find out why it happens. Each of these is a workaround unless the cause is understood and cannot be fixed here: a retry, a `sleep` or longer timeout, an `|| true` or `2>/dev/null` that swallows an error, a skipped or loosened test case, a special case for one host or one bad input, a shellcheck directive added to get past a warning.
+- **A workaround needs an open issue.** It is acceptable only when the cause lies outside this repository (an upstream bug, a distribution's packaging, a quirk of one host's hardware) or the real fix is deliberately deferred. File the issue for the real fix before writing the workaround, or link the upstream one.
+- **Mark it where it lives.** The comment at the workaround says what it works around and names the issue whose fix removes it, e.g. `# pulsemixer drops the first volume change after a sink switch; remove with #12.` A workaround without an issue number is a review finding.
+- **Say so in the commit.** A commit that adds a workaround says so in its message, with the issue number, so it is not read as a fix.
+
+
 ## Testing
 
 - The test suite should not have tests that are tautological, or too structure-sensitive, or where stubs don't match reality.
