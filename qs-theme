@@ -425,6 +425,11 @@ resolve() {
           # the part its author tuned by eye.
           def("dark_background",   mix(A["background"], "#000000", 0.25))
           def("darker_background", mix(A["background"], "#000000", 0.50))
+          # The Fusion bevels of Qt need shades lighter than the background on
+          # every theme; lighter_background is accent-tinted and, on a
+          # light theme, darker than the background.
+          def("bevel_midlight",    mix(A["background"], "#ffffff", 0.15))
+          def("bevel_light",       mix(A["background"], "#ffffff", 0.30))
           split("black red green yellow blue magenta cyan orange foreground white",
                 hue, " ")
           for (i in hue) def("bright_" hue[i], mix(A[hue[i]], "#ffffff", 0.20))
