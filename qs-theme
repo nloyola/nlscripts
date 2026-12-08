@@ -718,13 +718,17 @@ cmd_set() {
 
     hypr_layout_save
 
-    work=${TMPDIR:-/tmp}/qs-theme.$$
-    mkdir -p "$work" || exit 1
-    trap 'rm -rf "$work"' EXIT INT TERM
-
     # Rendered whole into a scratch directory and moved into place only once
     # every template has come out clean, so a typo in one template cannot
-    # leave half the desktop on the new theme and half on the old.
+    # leave half the desktop on the new theme and half on the old. The scratch
+    # directory is inside $STATE, not $TMPDIR: each move must be a rename on
+    # one filesystem. Across filesystems mv deletes the target and writes a
+    # new one, and a reader starting in between - a GTK app, the root unit
+    # watching chrome-policy.json - would find it missing or half written.
+    mkdir -p "$STATE" || exit 1
+    work=$(mktemp -d "$STATE/.qs-theme-set.XXXXXX") || exit 1
+    trap 'rm -rf "$work"' EXIT INT TERM
+
     sedscript=$work/subst.sed
     resolve "$name" > "$work/resolved.tsv" || exit 1
     awk -F "$TAB" '{ printf "s|{{ *%s *}}|%s|g\n", $1, $2 }' \
@@ -738,12 +742,11 @@ cmd_set() {
         render "$tpl" "$work/$base"
     done
 
-    mkdir -p "$STATE" || exit 1
+    printf '%s\n' "$name" > "$work/theme.name" || exit 1
     for f in "$work"/*; do
         case $f in *subst.sed|*resolved.tsv) continue ;; esac
-        mv -- "$f" "$STATE/$(basename "$f")" || exit 1
+        mv -f -- "$f" "$STATE/$(basename "$f")" || exit 1
     done
-    printf '%s\n' "$name" > "$STATE/theme.name"
 
     # btm has no include directive and its config is not repo managed, so the
     # generated file IS the config.
