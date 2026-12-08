@@ -1,5 +1,5 @@
 #!/bin/sh
-# One palette, six apps. The desktop's theme resolver and renderer.
+# One palette, the whole desktop. The desktop's theme resolver and renderer.
 #
 #   qs-theme set <name>
 #       Resolve <name>, render every template in ~/.config/theme/templates
@@ -62,6 +62,7 @@
 #   rofi-colors.rasi      rofi             @import                next launch
 #   hypr-colors.conf      Hyprland         source = + $vars       hyprctl reload
 #   mako-config           mako             mako -c <path>         makoctl reload
+#   gtk.css               GTK 3 and 4      ~/.config/gtk-*/gtk.css next launch
 #   (none)                herdr            theme "terminal"       SIGWINCH
 #
 # Two consumers have no include directive, so their whole config is generated:
@@ -126,8 +127,8 @@
 # QS_THEME_DIR relocates the theme directory, QS_THEME_STATE the generated one,
 # QS_THEME_CACHE the preview cache, QS_THEME_BOTTOM the btm config,
 # QS_THEME_WALLPAPER_LIB the wallpaper library, and QS_THEME_DRY=1 renders
-# without touching wallpapers or signalling anything - which is what the test
-# script drives.
+# without touching wallpapers, gsettings or signalling anything - which is
+# what the test script drives.
 
 THEME_DIR=${QS_THEME_DIR:-$HOME/.config/theme}
 STATE=${QS_THEME_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/theme}
@@ -577,6 +578,30 @@ hypr_layout_restore() {
     hyprctl keyword general:layout "$hypr_layout" >/dev/null 2>&1
 }
 
+# ── GTK light/dark ───────────────────────────────────────────────────────
+# gtk.css carries the colours, but whether GTK draws a light or a dark theme
+# underneath them is session state, not a file. Two keys, both from the
+# palette's mode:
+#
+#   color-scheme   what libadwaita follows, live, in apps already open
+#   gtk-theme      adw-gtk3 or adw-gtk3-dark, read by GTK 3 apps at start
+#
+# Without the second, a light theme's gtk.css would paint light colours over
+# a dark theme's borders and shadows. adw-gtk3 itself comes from nixpkgs
+# (nix/desktop.nix). A session with no D-Bus - a TTY, an X session started
+# without one - cannot be told, so a failure is said and not fatal: the files
+# are already in place for the next login.
+set_gtk_mode() {
+    command -v gsettings >/dev/null || return 0
+    case $1 in
+        light) gtk_scheme=prefer-light gtk_theme=adw-gtk3 ;;
+        *)     gtk_scheme=prefer-dark  gtk_theme=adw-gtk3-dark ;;
+    esac
+    gsettings set org.gnome.desktop.interface color-scheme "$gtk_scheme" &&
+        gsettings set org.gnome.desktop.interface gtk-theme "$gtk_theme" ||
+        echo "qs-theme: could not set the GTK light/dark mode" >&2
+}
+
 # ── Reload ───────────────────────────────────────────────────────────────
 # Every one of these is a no-op when the app is not running, which is every X
 # session and every TTY, so none of them is guarded by a session check.
@@ -701,10 +726,11 @@ cmd_set() {
     # every template has come out clean, so a typo in one template cannot
     # leave half the desktop on the new theme and half on the old.
     sedscript=$work/subst.sed
-    resolve "$name" |
-        awk -F "$TAB" '{ printf "s|{{ *%s *}}|%s|g\n", $1, $2 }' > "$sedscript" ||
-        exit 1
+    resolve "$name" > "$work/resolved.tsv" || exit 1
+    awk -F "$TAB" '{ printf "s|{{ *%s *}}|%s|g\n", $1, $2 }' \
+        "$work/resolved.tsv" > "$sedscript" || exit 1
     [ -s "$sedscript" ] || die "resolved nothing for $name"
+    mode=$(awk -F "$TAB" '$1 == "mode" { print $2; exit }' "$work/resolved.tsv")
 
     for tpl in "$THEME_DIR"/templates/*.tpl; do
         [ -r "$tpl" ] || continue
@@ -714,7 +740,7 @@ cmd_set() {
 
     mkdir -p "$STATE" || exit 1
     for f in "$work"/*; do
-        case $f in *subst.sed) continue ;; esac
+        case $f in *subst.sed|*resolved.tsv) continue ;; esac
         mv -- "$f" "$STATE/$(basename "$f")" || exit 1
     done
     printf '%s\n' "$name" > "$STATE/theme.name"
@@ -728,6 +754,7 @@ cmd_set() {
 
     if [ "$QS_THEME_DRY" != 1 ]; then
         deal_wallpapers "$name"
+        set_gtk_mode "$mode"
         reload_consumers
     fi
 
