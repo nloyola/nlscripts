@@ -63,6 +63,8 @@
 #   hypr-colors.conf      Hyprland         source = + $vars       hyprctl reload
 #   mako-config           mako             mako -c <path>         makoctl reload
 #   gtk.css               GTK 3 and 4      ~/.config/gtk-*/gtk.css next launch
+#   qt6ct-colors.conf     Qt (qt6ct)       color_scheme_path      next launch
+#   chrome-policy.json    Chrome           root .path unit        live
 #   (none)                herdr            theme "terminal"       SIGWINCH
 #
 # Two consumers have no include directive, so their whole config is generated:
