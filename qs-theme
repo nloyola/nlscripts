@@ -591,14 +591,22 @@ hypr_layout_restore() {
 # (nix/desktop.nix). A session with no D-Bus - a TTY, an X session started
 # without one - cannot be told, so a failure is said and not fatal: the files
 # are already in place for the next login.
+#
+# WHY IT READS THE KEY BACK. With no session bus, `gsettings set` prints a
+# dconf warning, drops the write and still exits 0, so its status says
+# nothing. `gsettings get` reads the dconf database directly, bus or not, so
+# the two keys holding the wanted values is the real test - and when they
+# already did, nothing needed saying.
 set_gtk_mode() {
     command -v gsettings >/dev/null || return 0
     case $1 in
         light) gtk_scheme=prefer-light gtk_theme=adw-gtk3 ;;
         *)     gtk_scheme=prefer-dark  gtk_theme=adw-gtk3-dark ;;
     esac
-    gsettings set org.gnome.desktop.interface color-scheme "$gtk_scheme" &&
-        gsettings set org.gnome.desktop.interface gtk-theme "$gtk_theme" ||
+    gsettings set org.gnome.desktop.interface color-scheme "$gtk_scheme"
+    gsettings set org.gnome.desktop.interface gtk-theme "$gtk_theme"
+    [ "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" = "'$gtk_scheme'" ] &&
+        [ "$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null)" = "'$gtk_theme'" ] ||
         echo "qs-theme: could not set the GTK light/dark mode" >&2
 }
 
