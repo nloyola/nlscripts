@@ -4,46 +4,204 @@
 #
 #   srv02:/opt/syncthing/Sync/backup/db/  ->  <this host>:~/backups/db/nordita/
 #                                         ->  berlix:/home/nelson/backups/db/nordita/
+#   srv02:/opt/syncthing/Sync/norweb_unversioned.zip
+#       ->  .../nordita/unversioned/norweb_unversioned-<UTC date of its mtime>.zip
+#
+# Usage: nordita-db-backup-sync [-n]
+#   -n  dry run: copy and delete nothing, print what would be deleted. The
+#       staging copy is not refreshed either, so its prune list is the one the
+#       last real run left behind.
+#
+# Exit 0 done, 1 run on berlix itself, srv02 unreachable, or a copy, listing
+# or delete failed (the run stops there), 2 a usage error.
 #
 # Runs from any workstation that can reach srv02, which in practice means one
 # with the SU VPN up (asterix, gudrun). Each relay host keeps its own staging
 # copy, so the hosts do not need to agree on what they have already fetched.
 #
-# No --delete on either hop: berlix holds older dumps and extra folders
-# (combodb2020, db_caa) that are not on srv02 and must be kept.
+# RETENTION IS 14 DAYS, in the staging copy and on berlix, for the four nightly
+# folders (norweb, processwire, krono, redirects) and unversioned/. A dump's age
+# comes from its name, <prefix>_YYYY-MM-DD_HHMMSS.<ext> (unversioned:
+# norweb_unversioned-YYYY-MM-DD.zip, dated midnight), taken as UTC, never from
+# its mtime. The newest dump of each folder is never deleted, so a dump job on
+# srv02 that dies cannot let pruning empty the folder; berlix's status page
+# (vps-db-backup-pull) shows the folder stale instead. A dump the retention
+# would delete is not copied in the first place.
 #
-# Usage: nordita-db-backup-sync [-n]    (-n = dry run)
+# THE FOLDERS ARE NAMED, NOT FOUND. combodb2020/ and db_caa/ on berlix hold
+# old one-off dumps that exist nowhere else, so pruning never looks outside the
+# five folders above. Inside them, a file whose name does not carry a stamp
+# (the hand-made dumps in norweb/, e.g. 2022-10-21_norweb.sql.gz) is never
+# pruned either.
+#
+# NOTHING IS DELETED BY RSYNC. Neither hop passes --delete; only the retention
+# removes anything, and only from the folders it names.
+#
+# THE UNVERSIONED ZIP is overwritten in place on srv02, so each run keeps it
+# under the UTC date of its mtime, and skips the copy when the staging copy
+# already holds that name.
+#
+# NORDITA_DB_BACKUP_SYNC_SRC_DIR    srv02's dump tree (default
+#                                   /opt/syncthing/Sync/backup/db/)
+# NORDITA_DB_BACKUP_SYNC_SRC_ZIP    srv02's unversioned zip (default
+#                                   /opt/syncthing/Sync/norweb_unversioned.zip)
+# NORDITA_DB_BACKUP_SYNC_STAGE      this host's staging copy (default
+#                                   ~/backups/db/nordita/)
+# NORDITA_DB_BACKUP_SYNC_DEST_HOST  the destination host (default berlix)
+# NORDITA_DB_BACKUP_SYNC_DEST_DIR   the copy on it (default
+#                                   /home/nelson/backups/db/nordita/)
+# NORDITA_DB_BACKUP_SYNC_SSH        the ssh to run (default ssh)
+# NORDITA_DB_BACKUP_SYNC_RSYNC      the rsync to run (default rsync)
+# NORDITA_DB_BACKUP_SYNC_NOW        the time to judge ages against, in seconds
+#                                   since the epoch (default: now)
+# The tests in home_config's scripts/tests/nordita-db-backup-sync-test.sh set
+# all of these: the paths to fixture trees, ssh and rsync to shims that drop
+# the host and act locally, and the clock to a fixed time.
 
 set -euo pipefail
 
 SRC_HOST=nordita-syncthing
-SRC_DIR=/opt/syncthing/Sync/backup/db/
-STAGE_DIR="$HOME/backups/db/nordita/"
-DEST_HOST=berlix
-DEST_DIR=/home/nelson/backups/db/nordita/
+SRC_DIR=${NORDITA_DB_BACKUP_SYNC_SRC_DIR:-/opt/syncthing/Sync/backup/db/}
+SRC_ZIP=${NORDITA_DB_BACKUP_SYNC_SRC_ZIP:-/opt/syncthing/Sync/norweb_unversioned.zip}
+STAGE_DIR=${NORDITA_DB_BACKUP_SYNC_STAGE:-$HOME/backups/db/nordita/}
+DEST_HOST=${NORDITA_DB_BACKUP_SYNC_DEST_HOST:-berlix}
+DEST_DIR=${NORDITA_DB_BACKUP_SYNC_DEST_DIR:-/home/nelson/backups/db/nordita/}
+SSH=${NORDITA_DB_BACKUP_SYNC_SSH:-ssh}
+RSYNC=${NORDITA_DB_BACKUP_SYNC_RSYNC:-rsync}
+NOW=${NORDITA_DB_BACKUP_SYNC_NOW:-$(date +%s)}
 
-if [ "$(hostname)" = "$DEST_HOST" ]; then
-    echo "STOP: run this from a workstation, not from $DEST_HOST (the destination)" >&2
-    exit 1
-fi
+SRC_RSYNC_PATH='sudo -n -u syncthing rsync'
+RETAIN_SECS=$((14 * 24 * 3600))
+
+me=${0##*/}
+
+die() { echo "$me: $*" >&2; exit 1; }
+
+usage() {
+    echo "usage: $me [-n]" >&2
+    exit 2
+}
 
 dry_run=()
-if [ "${1:-}" = -n ]; then
-    dry_run=(--dry-run)
+case $# in
+    0) ;;
+    1) [ "$1" = -n ] || usage; dry_run=(--dry-run) ;;
+    *) usage ;;
+esac
+[[ $NOW =~ ^[0-9]+$ ]] || { echo "$me: NORDITA_DB_BACKUP_SYNC_NOW is not a number: $NOW" >&2; exit 2; }
+
+if [ "$(hostname)" = "$DEST_HOST" ]; then
+    die "STOP: run this from a workstation, not from $DEST_HOST (the destination)"
 fi
 
-if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$SRC_HOST" true 2>/dev/null; then
-    echo "STOP: cannot reach or log in to $SRC_HOST - is the SU VPN up?" >&2
-    exit 1
+# Stamps are fixed-width UTC, YYYYMMDDTHHMMSSZ, so string order is time order.
+cutoff=$(date -u -d "@$((NOW - RETAIN_SECS))" +%Y%m%dT%H%M%SZ)
+
+# dump_stamp <folder> <file name> - print the file's stamp if the folder is one
+# the retention covers and the name carries a stamp, else fail.
+dump_stamp() {
+    local re
+    case $1 in
+        norweb|processwire|krono|redirects)
+            re='^[A-Za-z0-9._-]+_([0-9]{4})-([0-9]{2})-([0-9]{2})_([0-9]{6})\.[A-Za-z0-9.]+$'
+            [[ $2 =~ $re ]] || return 1
+            printf '%s%s%sT%sZ\n' "${BASH_REMATCH[@]:1:4}" ;;
+        unversioned)
+            re='^norweb_unversioned-([0-9]{4})-([0-9]{2})-([0-9]{2})\.zip$'
+            [[ $2 =~ $re ]] || return 1
+            printf '%s%s%sT000000Z\n' "${BASH_REMATCH[@]:1:3}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# expired - read "<folder>/<file>" lines, print those the retention deletes:
+# stamped dumps older than the cutoff, all but each folder's newest.
+expired() {
+    local path folder name stamp
+    while IFS= read -r path; do
+        folder=${path%%/*} name=${path#*/}
+        [ "$folder" != "$path" ] && [[ $name != */* ]] || continue
+        stamp=$(dump_stamp "$folder" "$name") || continue
+        printf '%s %s\n' "$stamp" "$path"
+    done | sort -r |
+        awk -v cutoff="$cutoff" '{
+            split($2, p, "/")
+            if ((p[1] in seen) && $1 < cutoff) print $2
+            seen[p[1]] = 1
+        }'
+}
+
+# list_tree <rsync args...> - list the regular files under a tree, one path
+# per line relative to its root. rsync --list-only prints
+# "mode size date time path".
+list_tree() {
+    "$RSYNC" -r --list-only "$@" |
+        awk '{ t = substr($1, 1, 1); sub(/^([^ ]+ +){4}/, "") } t == "-"'
+}
+
+# report_deletes <file> - print each path in the file as a delete.
+report_deletes() {
+    local f verb=delete
+    [ ${#dry_run[@]} -eq 0 ] || verb='would delete'
+    while IFS= read -r f; do echo "$verb $f"; done <"$1"
+}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+if ! "$SSH" -o BatchMode=yes -o ConnectTimeout=10 "$SRC_HOST" true 2>/dev/null; then
+    die "STOP: cannot reach or log in to $SRC_HOST - is the SU VPN up?"
 fi
 
 echo "==> $SRC_HOST:$SRC_DIR -> $STAGE_DIR"
 mkdir -p "$STAGE_DIR"
-rsync -avh --partial "${dry_run[@]}" \
-    --rsync-path='sudo -n -u syncthing rsync' \
+src_list=$(list_tree --rsync-path="$SRC_RSYNC_PATH" "$SRC_HOST:$SRC_DIR") ||
+    die "cannot list $SRC_HOST:$SRC_DIR"
+# The names were checked by dump_stamp, so they hold no rsync wildcard; the
+# leading / anchors each pattern at the top of the transfer.
+printf '%s\n' "$src_list" | expired | sed 's|^|/|' >"$work/skip"
+"$RSYNC" -avh --partial "${dry_run[@]}" \
+    --rsync-path="$SRC_RSYNC_PATH" --exclude-from="$work/skip" \
     "$SRC_HOST:$SRC_DIR" "$STAGE_DIR"
+
+echo "==> $SRC_HOST:$SRC_ZIP -> ${STAGE_DIR%/}/unversioned/"
+# TZ=UTC: --list-only prints the mtime in this host's local time.
+zip_date=$(TZ=UTC "$RSYNC" --list-only --rsync-path="$SRC_RSYNC_PATH" "$SRC_HOST:$SRC_ZIP" |
+    awk 'NR == 1 { gsub("/", "-", $3); print $3 }') ||
+    die "cannot list $SRC_HOST:$SRC_ZIP"
+[[ $zip_date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
+    die "cannot read the date of $SRC_HOST:$SRC_ZIP (got '$zip_date')"
+zip_name=unversioned/norweb_unversioned-$zip_date.zip
+if [ -e "${STAGE_DIR%/}/$zip_name" ]; then
+    echo "$zip_name is already there"
+else
+    mkdir -p "${STAGE_DIR%/}/unversioned"
+    "$RSYNC" -avh --partial "${dry_run[@]}" --rsync-path="$SRC_RSYNC_PATH" \
+        "$SRC_HOST:$SRC_ZIP" "${STAGE_DIR%/}/$zip_name"
+fi
+
+echo "==> pruning $STAGE_DIR to 14 days"
+stage_list=$(list_tree "$STAGE_DIR") || die "cannot list $STAGE_DIR"
+printf '%s\n' "$stage_list" | expired >"$work/stage-expired"
+report_deletes "$work/stage-expired"
+if [ ${#dry_run[@]} -eq 0 ]; then
+    while IFS= read -r f; do
+        rm -f -- "${STAGE_DIR%/}/$f"
+    done <"$work/stage-expired"
+fi
 
 echo "==> $STAGE_DIR -> $DEST_HOST:$DEST_DIR"
 # shellcheck disable=SC2029  # expanding DEST_DIR locally is intended
-ssh "$DEST_HOST" "mkdir -p '$DEST_DIR'"
-rsync -avh --partial "${dry_run[@]}" "$STAGE_DIR" "$DEST_HOST:$DEST_DIR"
+"$SSH" "$DEST_HOST" "mkdir -p '$DEST_DIR'"
+"$RSYNC" -avh --partial "${dry_run[@]}" "$STAGE_DIR" "$DEST_HOST:$DEST_DIR"
+
+echo "==> pruning $DEST_HOST:$DEST_DIR to 14 days"
+dest_list=$(list_tree "$DEST_HOST:$DEST_DIR") || die "cannot list $DEST_HOST:$DEST_DIR"
+printf '%s\n' "$dest_list" | expired >"$work/dest-expired"
+report_deletes "$work/dest-expired"
+if [ ${#dry_run[@]} -eq 0 ] && [ -s "$work/dest-expired" ]; then
+    # The names come from berlix's own listing and passed dump_stamp, so they
+    # hold no quote or newline.
+    # shellcheck disable=SC2029  # expanding DEST_DIR locally is intended
+    "$SSH" "$DEST_HOST" "cd '$DEST_DIR' && xargs -d '\n' rm -f --" <"$work/dest-expired"
+fi
