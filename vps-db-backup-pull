@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Pull the nightly database dumps from each VPS into berlix's ~/backups/db.
+#
+#   vps-db-backup-pull HOST...
+#       For each HOST, copy the dumps under <HOST>-backup:/ (the VPS's
+#       /var/backups/db, seen through a read-only rrsync) into
+#       ~/backups/db/<HOST>/<app>/, prune that copy to 14 days, and check
+#       that every app has a dump less than 36 hours old. Finishes with one
+#       line per host: ok, stale (and which apps), or unreachable (and why).
+#
+# Exit 0 every host ok, 1 an app is stale or has no dump, 2 a host could not
+# be reached or listed, or a usage error. As in update-all-hosts, not knowing
+# outranks a known failure. One host failing never stops the others.
+#
+# Run nightly by berlix's vps-db-backup-pull user unit (nix/hosts/berlix.nix in
+# home_config), which names the hosts. Each host needs a `<HOST>-backup` SSH
+# alias holding the pull key, and serves its dumps with home_config's
+# nix/db-backup-serve.nix.
+#
+# THE CONTRACT. Each VPS keeps one directory per app under /var/backups/db, and
+# a dump is a complete file named <app>-YYYYMMDDTHHMMSSZ.<ext>, its UTC time in
+# the name. Anything else in the tree is neither copied nor pruned. The time
+# comes from the name, never the mtime, so a copy, a restore from backup or a
+# touch cannot make an old dump look new.
+#
+# THE STAMPS ARE COMPARED AS STRINGS. They are fixed-width UTC, so string order
+# is time order: the 14-day cutoff and the 36-hour freshness limit are each
+# turned into a stamp once, and every dump is compared against those.
+#
+# RETENTION IS 14 DAYS, and the newest dump of an app is never deleted, so a
+# dump job that dies cannot let pruning empty the directory: the app goes stale
+# instead. A dump the retention would delete is not copied in the first place.
+# Pruning touches only the local copy; the VPS prunes its own.
+#
+# NOTHING IS DELETED BY RSYNC. The copy names the files it wants (--files-from)
+# and never passes --delete; only the retention removes anything here.
+#
+# VPS_DB_BACKUP_PULL_DEST   where the host directories go (default ~/backups/db)
+# VPS_DB_BACKUP_PULL_RSYNC  the rsync to run (default rsync); the tests in
+#                           home_config's scripts/tests/vps-db-backup-pull-test.sh
+#                           point it at a stub that serves fixture trees
+# VPS_DB_BACKUP_PULL_NOW    the time to judge ages against, in seconds since
+#                           the epoch (default: now); the same tests fix it
+
+set -uo pipefail
+
+# The dumps hold every row of every app: whatever this run creates, directories
+# included, is for this user alone.
+umask 077
+
+DEST=${VPS_DB_BACKUP_PULL_DEST:-$HOME/backups/db}
+RSYNC=${VPS_DB_BACKUP_PULL_RSYNC:-rsync}
+NOW=${VPS_DB_BACKUP_PULL_NOW:-$(date +%s)}
+
+RETAIN_SECS=$((14 * 24 * 3600))
+FRESH_SECS=$((36 * 3600))
+
+# BatchMode: an unattended run must fail rather than wait on a prompt.
+SSH_CMD='ssh -o BatchMode=yes -o ConnectTimeout=20'
+
+me=${0##*/}
+
+die() { echo "$me: $*" >&2; exit 2; }
+
+usage() {
+    echo "usage: $me HOST..." >&2
+    exit 2
+}
+
+[ $# -gt 0 ] || usage
+case $1 in -h|--help) usage ;; -*) die "unknown option $1" ;; esac
+[[ $NOW =~ ^[0-9]+$ ]] || die "VPS_DB_BACKUP_PULL_NOW is not a number: $NOW"
+
+stamp_at() { date -u -d "@$1" +%Y%m%dT%H%M%SZ; }
+
+cutoff=$(stamp_at $((NOW - RETAIN_SECS)))
+fresh=$(stamp_at $((NOW - FRESH_SECS)))
+
+# dump_stamp <app> <file name> - print the file's stamp if the name follows
+# the contract for that app, else fail.
+dump_stamp() {
+    local re='^(.+)-([0-9]{8}T[0-9]{6}Z)\.[^/]+$'
+    [[ $2 =~ $re ]] && [ "${BASH_REMATCH[1]}" = "$1" ] || return 1
+    printf '%s\n' "${BASH_REMATCH[2]}"
+}
+
+# select_dumps - read "<app>/<file>" lines, print "<stamp> <app>/<file>" for
+# each contract dump, then keep, per app, those inside the retention plus the
+# newest. Output: the kept paths, one per line.
+select_dumps() {
+    local path app name stamp
+    while IFS= read -r path; do
+        app=${path%%/*} name=${path#*/}
+        [ "$app" != "$path" ] && [[ $name != */* ]] || continue
+        stamp=$(dump_stamp "$app" "$name") || continue
+        printf '%s %s\n' "$stamp" "$path"
+    done | sort -r |
+        awk -v cutoff="$cutoff" '{
+            split($2, p, "/")
+            if (!(p[1] in seen) || $1 >= cutoff) print $2
+            seen[p[1]] = 1
+        }'
+}
+
+# list_remote <host> - list the host's dump root: "d <app>" for each app
+# directory, "f <app>/<file>" for each regular file. rsync --list-only prints
+# "mode size date time path".
+list_remote() {
+    "$RSYNC" -r --list-only -e "$SSH_CMD" "$1-backup:" |
+        awk '{ t = substr($1, 1, 1); sub(/^([^ ]+ +){4}/, "") }
+             t == "d" && $0 != "." && $0 !~ /\// { print "d " $0 }
+             t == "-" { print "f " $0 }'
+}
+
+# prune <app dir> - delete the contract dumps older than the retention, all
+# but the newest. Prints nothing; fails if a delete fails.
+prune() {
+    local dir=$1 app=${1##*/} f stamp
+    local -a files=()
+    for f in "$dir"/*; do
+        [ -f "$f" ] || continue
+        stamp=$(dump_stamp "$app" "${f##*/}") || continue
+        files+=("$stamp ${f##*/}")
+    done
+    [ ${#files[@]} -gt 1 ] || return 0
+    printf '%s\n' "${files[@]}" | sort -r | tail -n +2 |
+        while read -r stamp f; do
+            [[ $stamp < $cutoff ]] || continue
+            rm -f -- "$dir/$f" || exit 1
+        done
+}
+
+# newest_stamp <app dir> - the newest contract dump's stamp, or nothing.
+newest_stamp() {
+    local dir=$1 app=${1##*/} f stamp best=
+    for f in "$dir"/*; do
+        [ -f "$f" ] || continue
+        stamp=$(dump_stamp "$app" "${f##*/}") || continue
+        [[ $stamp > $best ]] && best=$stamp
+    done
+    printf '%s\n' "$best"
+}
+
+# pull_host <host> - sets $verdict ("ok", "stale ..." or "unreachable ...")
+# and returns 0, 1 or 2.
+pull_host() {
+    local host=$1 err listing wanted app dir newest
+    local -a stale=()
+    local root="$DEST/$host"
+    err=$(mktemp) || { verdict="unreachable: mktemp failed"; return 2; }
+
+    if ! listing=$(list_remote "$host" 2>"$err"); then
+        verdict="unreachable: $(head -n 1 "$err")"
+        rm -f "$err"
+        return 2
+    fi
+
+    # Every app directory the host serves, empty ones included: an app with
+    # no dump at all is the clearest kind of stale.
+    local -a apps=()
+    mapfile -t apps < <(printf '%s\n' "$listing" | sed -n 's/^d //p')
+
+    wanted=$(printf '%s\n' "$listing" | sed -n 's/^f //p' | select_dumps)
+    mkdir -p "$root" || { verdict="unreachable: cannot create $root"; rm -f "$err"; return 2; }
+
+    if [ -n "$wanted" ] &&
+       ! printf '%s\n' "$wanted" |
+            "$RSYNC" -t --files-from=- -e "$SSH_CMD" "$host-backup:" "$root/" 2>"$err"; then
+        verdict="unreachable: copy failed: $(head -n 1 "$err")"
+        rm -f "$err"
+        return 2
+    fi
+    rm -f "$err"
+
+    for app in "${apps[@]}"; do
+        dir="$root/$app"
+        mkdir -p "$dir"
+        if ! prune "$dir"; then
+            verdict="unreachable: could not prune $dir"
+            return 2
+        fi
+        newest=$(newest_stamp "$dir")
+        if [ -z "$newest" ]; then
+            stale+=("$app (no dump)")
+        elif [[ $newest < $fresh ]]; then
+            stale+=("$app (newest $newest)")
+        fi
+    done
+
+    if [ ${#apps[@]} -eq 0 ]; then
+        verdict="stale: no app directories on the host"
+        return 1
+    fi
+    if [ ${#stale[@]} -gt 0 ]; then
+        local IFS=,
+        verdict="stale: ${stale[*]}"
+        verdict=${verdict//,/, }
+        return 1
+    fi
+    verdict="ok (${#apps[@]} apps)"
+    return 0
+}
+
+worst=0
+for host in "$@"; do
+    verdict=
+    pull_host "$host"
+    rc=$?
+    printf '%-16s %s\n' "$host" "$verdict"
+    [ "$rc" -gt "$worst" ] && worst=$rc
+done
+exit "$worst"
