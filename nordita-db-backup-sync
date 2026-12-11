@@ -176,7 +176,9 @@ if [ -e "${STAGE_DIR%/}/$zip_name" ]; then
     echo "$zip_name is already there"
 else
     mkdir -p "${STAGE_DIR%/}/unversioned"
-    "$RSYNC" -avh --partial "${dry_run[@]}" --rsync-path="$SRC_RSYNC_PATH" \
+    # No --partial: a copy cut off must not leave a truncated file under the
+    # dated name, which the check above would then keep for good.
+    "$RSYNC" -avh "${dry_run[@]}" --rsync-path="$SRC_RSYNC_PATH" \
         "$SRC_HOST:$SRC_ZIP" "${STAGE_DIR%/}/$zip_name"
 fi
 
