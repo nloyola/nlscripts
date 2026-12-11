@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Pull the nightly database dumps from each VPS into berlix's ~/backups/db.
+# Pull the nightly database dumps from each VPS into berlix's ~/backups/db,
+# and write a status page showing how fresh every backup on berlix is.
 #
 #   vps-db-backup-pull HOST...
 #       For each HOST, copy the dumps under <HOST>-backup:/ (the VPS's
@@ -7,10 +8,13 @@
 #       ~/backups/db/<HOST>/<app>/, prune that copy to 14 days, and check
 #       that every app has a dump less than 36 hours old. Finishes with one
 #       line per host: ok, stale (and which apps), or unreachable (and why).
+#       Then rewrites the status page (THE STATUS PAGE below).
 #
 # Exit 0 every host ok, 1 an app is stale or has no dump, 2 a host could not
-# be reached or listed, or a usage error. As in update-all-hosts, not knowing
-# outranks a known failure. One host failing never stops the others.
+# be reached or listed, the status page could not be written, or a usage
+# error. As in update-all-hosts, not knowing outranks a known failure. One
+# host failing never stops the others. The Nordita and stock analyzer rows on
+# the page never change the exit status: this script does not fetch them.
 #
 # Run nightly by berlix's vps-db-backup-pull user unit (nix/hosts/berlix.nix in
 # home_config), which names the hosts. Each host needs a `<HOST>-backup` SSH
@@ -35,25 +39,59 @@
 # NOTHING IS DELETED BY RSYNC. The copy names the files it wants (--files-from)
 # and never passes --delete; only the retention removes anything here.
 #
-# VPS_DB_BACKUP_PULL_DEST   where the host directories go (default ~/backups/db)
-# VPS_DB_BACKUP_PULL_RSYNC  the rsync to run (default rsync); the tests in
-#                           home_config's scripts/tests/vps-db-backup-pull-test.sh
-#                           point it at a stub that serves fixture trees
-# VPS_DB_BACKUP_PULL_NOW    the time to judge ages against, in seconds since
-#                           the epoch (default: now); the same tests fix it
+# THE STATUS PAGE is one self-contained HTML file, index.html in the state
+# directory, rewritten atomically at the end of every run whatever the hosts
+# did. One row per app: its newest dump's time, age and size, how many dumps
+# berlix holds, and a status; each host's last pull result heads its table.
+# Below the hosts it lists the Nordita folders and the stock analyzer's pulls,
+# read from disk only: other jobs fetch those. The Nordita dumps are named
+# <prefix>_YYYY-MM-DD_HHMMSS.<ext> and the unversioned zips
+# norweb_unversioned-YYYY-MM-DD.zip, dated midnight; both are taken as UTC.
+# A row is red when its newest dump is over 36 hours old, it has none, or its
+# host could not be pulled.
+#
+# THE PAGE JUDGES ITSELF. A little inline JavaScript recomputes every age
+# against the viewer's clock, turns a row red once it passes 36 hours, and
+# marks the whole page stale once it is over 26 hours old. Without it a pull
+# job that stopped running would leave a page that looks fine forever.
+#
+# THE PAGE IS WORLD-READABLE (0644, its directory 0755) despite the umask
+# below, so the web server that serves it can read it. It holds names, sizes
+# and times, never a dump's contents.
+#
+# VPS_DB_BACKUP_PULL_DEST     where the host directories go (default ~/backups/db)
+# VPS_DB_BACKUP_PULL_STATE    where the status page goes (default
+#                             ${XDG_STATE_HOME:-~/.local/state}/vps-db-backup-pull)
+# VPS_DB_BACKUP_PULL_NORDITA  the Nordita folders shown on the page (default
+#                             ~/backups/db/nordita)
+# VPS_DB_BACKUP_PULL_STOCK    the stock analyzer's pulls shown on the page
+#                             (default ~/backups/stock_analyzer)
+# VPS_DB_BACKUP_PULL_RSYNC    the rsync to run (default rsync); the tests in
+#                             home_config's scripts/tests/vps-db-backup-pull-test.sh
+#                             point it at a stub that serves fixture trees
+# VPS_DB_BACKUP_PULL_NOW      the time to judge ages against, in seconds since
+#                             the epoch (default: now); the same tests fix it
 
 set -uo pipefail
 
 # The dumps hold every row of every app: whatever this run creates, directories
-# included, is for this user alone.
+# included, is for this user alone. The status page is the one exception.
 umask 077
 
 DEST=${VPS_DB_BACKUP_PULL_DEST:-$HOME/backups/db}
+STATE=${VPS_DB_BACKUP_PULL_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/vps-db-backup-pull}
+NORDITA=${VPS_DB_BACKUP_PULL_NORDITA:-$HOME/backups/db/nordita}
+STOCK=${VPS_DB_BACKUP_PULL_STOCK:-$HOME/backups/stock_analyzer}
 RSYNC=${VPS_DB_BACKUP_PULL_RSYNC:-rsync}
 NOW=${VPS_DB_BACKUP_PULL_NOW:-$(date +%s)}
 
 RETAIN_SECS=$((14 * 24 * 3600))
 FRESH_SECS=$((36 * 3600))
+PAGE_STALE_SECS=$((26 * 3600))
+
+# The Nordita folders the page lists. combodb2020/ and db_caa/ are one-off
+# archives that are never refreshed, so they are not shown.
+NORDITA_FOLDERS=(norweb processwire krono redirects unversioned)
 
 # BatchMode: an unattended run must fail rather than wait on a prompt.
 SSH_CMD='ssh -o BatchMode=yes -o ConnectTimeout=20'
@@ -82,6 +120,27 @@ dump_stamp() {
     local re='^(.+)-([0-9]{8}T[0-9]{6}Z)\.[^/]+$'
     [[ $2 =~ $re ]] && [ "${BASH_REMATCH[1]}" = "$1" ] || return 1
     printf '%s\n' "${BASH_REMATCH[2]}"
+}
+
+# name_stamp <kind> <app> <file name> - print the file's stamp in the
+# contract's form if the name follows that kind's naming, else fail.
+#   dump     the contract, <app>-YYYYMMDDTHHMMSSZ.<ext>
+#   nordita  <prefix>_YYYY-MM-DD_HHMMSS.<ext>
+#   zip      norweb_unversioned-YYYY-MM-DD.zip, dated midnight
+name_stamp() {
+    local re
+    case $1 in
+        dump) dump_stamp "$2" "$3" ;;
+        nordita)
+            re='_([0-9]{4})-([0-9]{2})-([0-9]{2})_([0-9]{6})\.[^/]+$'
+            [[ $3 =~ $re ]] || return 1
+            printf '%s%s%sT%sZ\n' "${BASH_REMATCH[@]:1:4}" ;;
+        zip)
+            re='^norweb_unversioned-([0-9]{4})-([0-9]{2})-([0-9]{2})\.zip$'
+            [[ $3 =~ $re ]] || return 1
+            printf '%s%s%sT000000Z\n' "${BASH_REMATCH[@]:1:3}" ;;
+        *) return 1 ;;
+    esac
 }
 
 # select_dumps - read "<app>/<file>" lines, print "<stamp> <app>/<file>" for
@@ -130,28 +189,67 @@ prune() {
         done
 }
 
-# newest_stamp <app dir> - the newest contract dump's stamp, or nothing.
-newest_stamp() {
-    local dir=$1 app=${1##*/} f stamp best=
-    for f in "$dir"/*; do
+# scan <kind> <app> <dir> - print "<newest stamp> <its size in bytes> <count>"
+# for the dumps in dir named the way kind says; "- - 0" when there are none,
+# or no dir.
+scan() {
+    local f stamp best='' size=- n=0
+    for f in "$3"/*; do
         [ -f "$f" ] || continue
-        stamp=$(dump_stamp "$app" "${f##*/}") || continue
-        [[ $stamp > $best ]] && best=$stamp
+        stamp=$(name_stamp "$1" "$2" "${f##*/}") || continue
+        n=$((n + 1))
+        if [[ $stamp > $best ]]; then
+            best=$stamp
+            size=$(stat -c %s -- "$f")
+        fi
     done
-    printf '%s\n' "$best"
+    printf '%s %s %s\n' "${best:--}" "$size" "$n"
 }
 
-# pull_host <host> - sets $verdict ("ok", "stale ..." or "unreachable ...")
-# and returns 0, 1 or 2.
+# ── the page's rows ─────────────────────────────────────────────────
+#
+# groups: "<key>\t<title>\t<note>\t<ok|bad>", one per table, in page order.
+# rows:   "<key>\t<app>\t<newest stamp or ->\t<size or ->\t<count>\t<state>",
+#         state being ok, stale, empty (no dump) or failed (host not pulled).
+groups=()
+rows=()
+
+# record <group key> <kind> <app> <dir> [failed] - add the row for one app or
+# folder, and leave its state and newest stamp in $row_state and $row_newest.
+record() {
+    local newest size n
+    read -r newest size n < <(scan "$2" "$3" "$4")
+    if [ -n "${5:-}" ]; then row_state=$5
+    elif [ "$newest" = - ]; then row_state=empty
+    elif [[ $newest < $fresh ]]; then row_state=stale
+    else row_state=ok
+    fi
+    row_newest=$newest
+    rows+=("$1"$'\t'"$3"$'\t'"$newest"$'\t'"$size"$'\t'"$n"$'\t'"$row_state")
+}
+
+# record_failed <host> - a row, marked failed, for each app already held here.
+record_failed() {
+    local dir
+    for dir in "$DEST/$1"/*/; do
+        [ -d "$dir" ] || continue
+        dir=${dir%/}
+        record "$1" dump "${dir##*/}" "$dir" failed
+    done
+}
+
+# pull_host <host> - sets $verdict ("ok", "stale ..." or "unreachable ..."),
+# records the host's rows, and returns 0, 1 or 2.
 pull_host() {
-    local host=$1 err listing wanted app dir newest
+    local host=$1 err listing wanted app dir
     local -a stale=()
     local root="$DEST/$host"
-    err=$(mktemp) || { verdict="unreachable: mktemp failed"; return 2; }
+    err=$(mktemp) || { verdict="unreachable: mktemp failed"; record_failed "$host"; return 2; }
 
     if ! listing=$(list_remote "$host" 2>"$err"); then
         verdict="unreachable: $(head -n 1 "$err")"
         rm -f "$err"
+        record_failed "$host"
         return 2
     fi
 
@@ -161,13 +259,19 @@ pull_host() {
     mapfile -t apps < <(printf '%s\n' "$listing" | sed -n 's/^d //p')
 
     wanted=$(printf '%s\n' "$listing" | sed -n 's/^f //p' | select_dumps)
-    mkdir -p "$root" || { verdict="unreachable: cannot create $root"; rm -f "$err"; return 2; }
+    if ! mkdir -p "$root"; then
+        verdict="unreachable: cannot create $root"
+        rm -f "$err"
+        record_failed "$host"
+        return 2
+    fi
 
     if [ -n "$wanted" ] &&
        ! printf '%s\n' "$wanted" |
             "$RSYNC" -t --files-from=- -e "$SSH_CMD" "$host-backup:" "$root/" 2>"$err"; then
         verdict="unreachable: copy failed: $(head -n 1 "$err")"
         rm -f "$err"
+        record_failed "$host"
         return 2
     fi
     rm -f "$err"
@@ -177,14 +281,17 @@ pull_host() {
         mkdir -p "$dir"
         if ! prune "$dir"; then
             verdict="unreachable: could not prune $dir"
+            record_failed "$host"
             return 2
         fi
-        newest=$(newest_stamp "$dir")
-        if [ -z "$newest" ]; then
-            stale+=("$app (no dump)")
-        elif [[ $newest < $fresh ]]; then
-            stale+=("$app (newest $newest)")
-        fi
+    done
+
+    for app in "${apps[@]}"; do
+        record "$host" dump "$app" "$root/$app"
+        case $row_state in
+            empty) stale+=("$app (no dump)") ;;
+            stale) stale+=("$app (newest $row_newest)") ;;
+        esac
     done
 
     if [ ${#apps[@]} -eq 0 ]; then
@@ -201,6 +308,158 @@ pull_host() {
     return 0
 }
 
+# ── the page ────────────────────────────────────────────────────────
+
+# esc <text> - the text, safe inside HTML content and attribute values.
+esc() {
+    local s=$1
+    s=${s//'&'/'&amp;'}
+    s=${s//'<'/'&lt;'}
+    s=${s//'>'/'&gt;'}
+    s=${s//'"'/'&quot;'}
+    printf '%s' "$s"
+}
+
+# span <seconds> - an age the way the page's JavaScript writes it.
+span() {
+    local s=$(($1 < 0 ? 0 : $1))
+    local d=$((s / 86400)) h=$((s % 86400 / 3600)) m=$((s % 3600 / 60))
+    if [ $d -gt 0 ]; then echo "${d}d ${h}h"
+    elif [ $h -gt 0 ]; then echo "${h}h ${m}m"
+    else echo "${m}m"
+    fi
+}
+
+# stamp_epoch <YYYYMMDDTHHMMSSZ> - seconds since the epoch.
+stamp_epoch() {
+    local s=$1
+    date -u -d "${s:0:4}-${s:4:2}-${s:6:2} ${s:9:2}:${s:11:2}:${s:13:2}" +%s
+}
+
+render_row() {
+    local key=$1 app=$2 newest=$3 size=$4 n=$5 state=$6
+    local epoch when=- age=- human=- cls=bad label attr=
+    case $state in
+        ok) cls=ok label=ok ;;
+        stale) label=stale ;;
+        empty) label="no dump" ;;
+        failed) label="pull failed" ;;
+    esac
+    if [ "$newest" != - ]; then
+        epoch=$(stamp_epoch "$newest")
+        when=$(date -u -d "@$epoch" '+%Y-%m-%d %H:%M UTC')
+        age=$(span $((NOW - epoch)))
+        human=$(numfmt --to=iec --suffix=B "$size")
+        attr=" data-newest=\"$epoch\""
+    fi
+    printf '<tr data-row="%s"%s class="%s"><td>%s</td><td>%s</td><td class="age">%s</td><td class="num">%s</td><td class="num">%s</td><td class="state">%s</td></tr>\n' \
+        "$(esc "$key/$app")" "$attr" "$cls" "$(esc "$app")" "$when" "$age" "$human" "$n" "$label"
+}
+
+render() {
+    local g key title note gcls r rkey rest bad any
+    local -a f
+    cat <<EOF
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Database backups on berlix</title>
+<style>
+:root { color-scheme: light dark; --ok: #1a7f37; --bad: #c62828; --bad-bg: #fde8e8; --line: #d0d7de; --muted: #57606a; }
+@media (prefers-color-scheme: dark) { :root { --ok: #3fb950; --bad: #ff7b72; --bad-bg: #3d1d1d; --line: #30363d; --muted: #8b949e; } }
+body { font: 15px/1.45 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+h2 { font-size: 1.1rem; margin: 2rem 0 .25rem; }
+h2.bad { color: var(--bad); }
+.meta, .note { color: var(--muted); margin: 0 0 .5rem; }
+.note.bad { color: var(--bad); }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.ok td.state { color: var(--ok); font-weight: 600; }
+tr.bad td { background: var(--bad-bg); }
+tr.bad td.state { color: var(--bad); font-weight: 600; }
+#stale-banner { display: none; background: var(--bad); color: #fff; padding: .6rem 1rem; font-weight: 600; border-radius: 4px; }
+body.page-stale #stale-banner { display: block; }
+</style>
+</head>
+<body data-generated="$NOW">
+<h1>Database backups on berlix</h1>
+<p class="meta">Generated $(date -u -d "@$NOW" '+%Y-%m-%d %H:%M UTC'), <span id="generated-age">0m</span> ago. A dump older than 36 hours is stale.</p>
+<p id="stale-banner">This page is over a day old: the nightly pull has stopped running, so nothing below shows what has happened since.</p>
+EOF
+    for g in "${groups[@]}"; do
+        IFS=$'\t' read -r key title note gcls <<<"$g"
+        any=
+        bad=$gcls
+        for r in "${rows[@]}"; do
+            rkey=${r%%$'\t'*}
+            [ "$rkey" = "$key" ] || continue
+            any=1
+            [[ $r == *$'\tok' ]] || bad=bad
+        done
+        [ -n "$any" ] || bad=bad
+        printf '<h2 class="%s">%s</h2>\n' "$bad" "$(esc "$title")"
+        printf '<p class="note %s">%s</p>\n' "$gcls" "$(esc "$note")"
+        echo '<table><thead><tr><th>App</th><th>Newest dump</th><th>Age</th><th class="num">Size</th><th class="num">Held</th><th>Status</th></tr></thead><tbody>'
+        for r in "${rows[@]}"; do
+            rkey=${r%%$'\t'*} rest=${r#*$'\t'}
+            [ "$rkey" = "$key" ] || continue
+            IFS=$'\t' read -r -a f <<<"$rest"
+            render_row "$key" "${f[@]}"
+        done
+        [ -n "$any" ] || printf '<tr data-row="%s" class="bad"><td colspan="6">nothing held</td></tr>\n' "$(esc "$key")"
+        echo '</tbody></table>'
+    done
+    cat <<EOF
+<script>
+(function () {
+  var FRESH = $FRESH_SECS, PAGE_STALE = $PAGE_STALE_SECS;
+  function span(s) {
+    s = Math.max(0, Math.floor(s));
+    var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m + 'm';
+  }
+  function refresh() {
+    var now = Date.now() / 1000;
+    var age = now - Number(document.body.getAttribute('data-generated'));
+    document.getElementById('generated-age').textContent = span(age);
+    if (age > PAGE_STALE) document.body.classList.add('page-stale');
+    var rows = document.querySelectorAll('tr[data-newest]');
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i], a = now - Number(r.getAttribute('data-newest'));
+      r.querySelector('.age').textContent = span(a);
+      if (a > FRESH && r.classList.contains('ok')) {
+        r.classList.remove('ok');
+        r.classList.add('bad');
+        r.querySelector('.state').textContent = 'stale';
+      }
+    }
+  }
+  refresh();
+  setInterval(refresh, 60000);
+})();
+</script>
+</body>
+</html>
+EOF
+}
+
+# write_page - render the page beside its target and move it into place.
+write_page() {
+    local tmp
+    mkdir -p "$STATE" && chmod 755 "$STATE" || return 1
+    tmp=$(mktemp "$STATE/.index.html.XXXXXX") || return 1
+    if render >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATE/index.html"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
 worst=0
 for host in "$@"; do
     verdict=
@@ -208,5 +467,23 @@ for host in "$@"; do
     rc=$?
     printf '%-16s %s\n' "$host" "$verdict"
     [ "$rc" -gt "$worst" ] && worst=$rc
+    gcls=ok
+    [ "$rc" -eq 0 ] || gcls=bad
+    groups+=("$host"$'\t'"$host"$'\t'"Last pull: $verdict"$'\t'"$gcls")
 done
+
+groups+=("nordita"$'\t'"Nordita"$'\t'"Read from $NORDITA; copied there by hand with nordita-db-backup-sync."$'\t'"ok")
+for folder in "${NORDITA_FOLDERS[@]}"; do
+    kind=nordita
+    [ "$folder" = unversioned ] && kind=zip
+    record nordita "$kind" "$folder" "$NORDITA/$folder"
+done
+
+groups+=("stock"$'\t'"Stock analyzer (tikitak-vps)"$'\t'"Read from $STOCK; pulled there by stock-analyzer-backup-pull."$'\t'"ok")
+record stock dump stock_data "$STOCK"
+
+if ! write_page; then
+    echo "$me: could not write the status page in $STATE" >&2
+    worst=2
+fi
 exit "$worst"
