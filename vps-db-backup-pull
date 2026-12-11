@@ -7,11 +7,13 @@
 #       /var/backups/db, seen through a read-only rrsync) into
 #       ~/backups/db/<HOST>/<app>/, prune that copy to 14 days, and check
 #       that every app has a dump less than 36 hours old. Finishes with one
-#       line per host: ok, stale (and which apps), or unreachable (and why).
+#       line per host: ok, stale (and which apps), copy failed (some dumps
+#       did not come; the rest are pruned and judged as usual), or
+#       unreachable (and why).
 #       Then rewrites the status page (THE STATUS PAGE below).
 #
 # Exit 0 every host ok, 1 an app is stale or has no dump, 2 a host could not
-# be reached or listed, the status page could not be written, or a usage
+# be reached or listed, a dump could not be copied, the status page could not be written, or a usage
 # error. As in update-all-hosts, not knowing outranks a known failure. One
 # host failing never stops the others. The Nordita and stock analyzer rows on
 # the page never change the exit status: this script does not fetch them.
@@ -238,10 +240,10 @@ record_failed() {
     done
 }
 
-# pull_host <host> - sets $verdict ("ok", "stale ..." or "unreachable ..."),
-# records the host's rows, and returns 0, 1 or 2.
+# pull_host <host> - sets $verdict ("ok", "stale ...", "copy failed ..." or
+# "unreachable ..."), records the host's rows, and returns 0, 1 or 2.
 pull_host() {
-    local host=$1 err listing wanted app dir
+    local host=$1 err listing wanted app dir copy_err=
     local -a stale=()
     local root="$DEST/$host"
     err=$(mktemp) || { verdict="unreachable: mktemp failed"; record_failed "$host"; return 2; }
@@ -266,13 +268,21 @@ pull_host() {
         return 2
     fi
 
-    if [ -n "$wanted" ] &&
-       ! printf '%s\n' "$wanted" |
-            "$RSYNC" -t --files-from=- -e "$SSH_CMD" "$host-backup:" "$root/" 2>"$err"; then
-        verdict="unreachable: copy failed: $(head -n 1 "$err")"
-        rm -f "$err"
-        record_failed "$host"
-        return 2
+    if [ -n "$wanted" ]; then
+        printf '%s\n' "$wanted" |
+            "$RSYNC" -t --files-from=- -e "$SSH_CMD" "$host-backup:" "$root/" 2>"$err"
+        case $? in
+            0) ;;
+            # Some files did not come (unreadable, or pruned on the VPS since
+            # the listing), but the host answered and the rest arrived: judge
+            # and prune what is here, and let the verdict carry the failure.
+            23|24) copy_err=$(head -n 1 "$err") ;;
+            *)
+                verdict="unreachable: copy failed: $(head -n 1 "$err")"
+                rm -f "$err"
+                record_failed "$host"
+                return 2 ;;
+        esac
     fi
     rm -f "$err"
 
@@ -294,6 +304,10 @@ pull_host() {
         esac
     done
 
+    if [ -n "$copy_err" ]; then
+        verdict="copy failed: $copy_err"
+        return 2
+    fi
     if [ ${#apps[@]} -eq 0 ]; then
         verdict="stale: no app directories on the host"
         return 1
