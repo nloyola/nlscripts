@@ -57,6 +57,22 @@
 # marks the whole page stale once it is over 26 hours old. Without it a pull
 # job that stopped running would leave a page that looks fine forever.
 #
+# THE PUSH TO UPTIME KUMA. After the page, the run pushes its result to a Push
+# monitor in berlix's Uptime Kuma: status=up when every host is ok, else
+# status=down, with each host's verdict as the message either way. Kuma alerts
+# when a push says down, and when none arrives within the monitor's interval,
+# so a timer that stopped firing is caught too. The Nordita and stock rows stay
+# out of it, as they stay out of the exit status. A failed push is logged and
+# changes nothing else: the exit status is the pull's.
+#
+# THE PUSH URL IS A SECRET: its last path segment is the monitor's token, and
+# anyone holding it can push a false up. So it lives outside the repo, in
+# VPS_DB_BACKUP_PULL_PUSH_URL_FILE (mode 0600), and goes to curl on stdin,
+# never in argv; curl's error is logged with the token cut out. The file holds
+# the URL Kuma shows; anything from its `?` on is dropped, as the script sets
+# the query. No file, no push. The URL must be one berlix reaches itself:
+# berlix cannot resolve its own tailnet name.
+#
 # THE PAGE IS WORLD-READABLE (0644, its directory 0755) despite the umask
 # below, so the web server that serves it can read it. It holds names, sizes
 # and times, never a dump's contents.
@@ -71,6 +87,11 @@
 # VPS_DB_BACKUP_PULL_RSYNC    the rsync to run (default rsync); the tests in
 #                             home_config's scripts/tests/vps-db-backup-pull-test.sh
 #                             point it at a stub that serves fixture trees
+# VPS_DB_BACKUP_PULL_PUSH_URL_FILE
+#                             the file holding the Uptime Kuma push URL (default
+#                             ${XDG_CONFIG_HOME:-~/.config}/vps-db-backup-pull/push-url)
+# VPS_DB_BACKUP_PULL_CURL     the curl to run (default curl); the same tests
+#                             point it at a wrapper that logs each request
 # VPS_DB_BACKUP_PULL_NOW      the time to judge ages against, in seconds since
 #                             the epoch (default: now); the same tests fix it
 
@@ -85,6 +106,8 @@ STATE=${VPS_DB_BACKUP_PULL_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/vps-db-b
 NORDITA=${VPS_DB_BACKUP_PULL_NORDITA:-$HOME/backups/db/nordita}
 STOCK=${VPS_DB_BACKUP_PULL_STOCK:-$HOME/backups/stock_analyzer}
 RSYNC=${VPS_DB_BACKUP_PULL_RSYNC:-rsync}
+PUSH_URL_FILE=${VPS_DB_BACKUP_PULL_PUSH_URL_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/vps-db-backup-pull/push-url}
+CURL=${VPS_DB_BACKUP_PULL_CURL:-curl}
 NOW=${VPS_DB_BACKUP_PULL_NOW:-$(date +%s)}
 
 RETAIN_SECS=$((14 * 24 * 3600))
@@ -474,13 +497,48 @@ write_page() {
     return 1
 }
 
+# ── the push ────────────────────────────────────────────────────────
+
+# curl_quote <text> - the text as a quoted string in a curl config file.
+curl_quote() {
+    local s=${1//'\'/'\\'}
+    s=${s//'"'/'\"'}
+    printf '"%s"' "$s"
+}
+
+# push <up|down> <message> - push the result to Uptime Kuma, if a push URL is
+# set (THE PUSH TO UPTIME KUMA above). Logs a failure; never fails the run.
+push() {
+    local url='' token err
+    [ -e "$PUSH_URL_FILE" ] || return 0
+    if ! { IFS= read -r url || [ -n "$url" ]; } <"$PUSH_URL_FILE"; then
+        echo "$me: could not push to Uptime Kuma: cannot read $PUSH_URL_FILE" >&2
+        return 0
+    fi
+    url=${url%%\?*}
+    url=${url%$'\r'}
+    if [ -z "$url" ]; then
+        echo "$me: could not push to Uptime Kuma: no URL in $PUSH_URL_FILE" >&2
+        return 0
+    fi
+    token=${url##*/}
+    if ! err=$(printf 'url = %s\nget\ndata-urlencode = %s\ndata-urlencode = %s\n' \
+                   "$(curl_quote "$url")" "$(curl_quote "status=$1")" "$(curl_quote "msg=$2")" |
+               "$CURL" -sS --fail --max-time 30 -o /dev/null --config - 2>&1); then
+        [ -n "$token" ] && err=${err//"$token"/<token>}
+        echo "$me: could not push to Uptime Kuma: ${err:-curl failed}" >&2
+    fi
+}
+
 worst=0
+summary=()
 for host in "$@"; do
     verdict=
     pull_host "$host"
     rc=$?
     printf '%-16s %s\n' "$host" "$verdict"
     [ "$rc" -gt "$worst" ] && worst=$rc
+    summary+=("$host: $verdict")
     gcls=ok
     [ "$rc" -eq 0 ] || gcls=bad
     groups+=("$host"$'\t'"$host"$'\t'"Last pull: $verdict"$'\t'"$gcls")
@@ -496,8 +554,14 @@ done
 groups+=("stock"$'\t'"Stock analyzer (tikitak-vps)"$'\t'"Read from $STOCK; pulled there by stock-analyzer-backup-pull."$'\t'"ok")
 record stock dump stock_data "$STOCK"
 
+status=up
+[ "$worst" -eq 0 ] || status=down
+message=$(printf '%s; ' "${summary[@]}")
+
 if ! write_page; then
     echo "$me: could not write the status page in $STATE" >&2
     worst=2
 fi
+
+push "$status" "${message%; }"
 exit "$worst"
